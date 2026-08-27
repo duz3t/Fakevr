@@ -1,0 +1,583 @@
+--------------------------------------------------------------------
+-- Fake VR Hands (R6 + R15, server-synced)
+--
+-- SETUP - this same script goes in TWO places:
+--   1) A normal Script  in ServerScriptService      (runs the server half)
+--   2) A LocalScript    in StarterPlayerScripts     (runs the client/UI half)
+-- It automatically detects which side it's running on, so you don't
+-- need to edit anything between the two copies.
+--------------------------------------------------------------------
+
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+-- ===================== CONFIG =====================
+local REACH_FORWARD = 2.0      -- studs in front of the torso hands rest at
+local MOVE_RANGE = 2.3         -- how far a joystick can push a hand up/down/left/right
+local LEFT_BASE = Vector3.new(-0.9, -0.2, -REACH_FORWARD)
+local RIGHT_BASE = Vector3.new(0.9, -0.2, -REACH_FORWARD)
+local BEND_REF = Vector3.new(0, -1, 0)   -- elbows bend downward
+local SEND_INTERVAL = 0.05     -- how often the client reports to the server (seconds)
+
+local JOINTS_BY_RIG = {
+	R15 = { "RightShoulder", "RightElbow", "RightWrist", "LeftShoulder", "LeftElbow", "LeftWrist" },
+	R6 = { "Right Shoulder", "Left Shoulder" },
+}
+
+-- ===================== RIG DETECTION =====================
+local function getRigInfo(character)
+	local upperTorso = character:FindFirstChild("UpperTorso")
+	if upperTorso then
+		local rUpper = character:FindFirstChild("RightUpperArm")
+		local rLower = character:FindFirstChild("RightLowerArm")
+		local rHand = character:FindFirstChild("RightHand")
+		local lUpper = character:FindFirstChild("LeftUpperArm")
+		local lLower = character:FindFirstChild("LeftLowerArm")
+		local lHand = character:FindFirstChild("LeftHand")
+		if not (rUpper and rLower and rHand and lUpper and lLower and lHand) then return nil end
+		return {
+			rigType = "R15",
+			torso = upperTorso,
+			right = { upper = rUpper, lower = rLower, hand = rHand },
+			left = { upper = lUpper, lower = lLower, hand = lHand },
+		}
+	end
+
+	local torso = character:FindFirstChild("Torso")
+	if torso then
+		local rArm = character:FindFirstChild("Right Arm")
+		local lArm = character:FindFirstChild("Left Arm")
+		if not (rArm and lArm) then return nil end
+		return {
+			rigType = "R6",
+			torso = torso,
+			right = { arm = rArm },
+			left = { arm = lArm },
+		}
+	end
+
+	return nil
+end
+
+-- ===================== JOINT CAPTURE / RESTORE =====================
+local function captureJoint(character, name)
+	local joint = character:FindFirstChild(name, true)
+	if not joint or not joint:IsA("Motor6D") then return nil end
+	return { name = name, parent = joint.Parent, part0 = joint.Part0, part1 = joint.Part1, c0 = joint.C0, c1 = joint.C1 }
+end
+
+local function destroyJoint(character, name)
+	local joint = character:FindFirstChild(name, true)
+	if joint then joint:Destroy() end
+end
+
+local function restoreJoint(data)
+	if not data or not data.parent then return end
+	if data.parent:FindFirstChild(data.name) then return end
+	local motor = Instance.new("Motor6D")
+	motor.Name = data.name
+	motor.Part0 = data.part0
+	motor.Part1 = data.part1
+	motor.C0 = data.c0
+	motor.C1 = data.c1
+	motor.Parent = data.parent
+end
+
+local function getArmParts(rigInfo)
+	if rigInfo.rigType == "R15" then
+		return { rigInfo.right.upper, rigInfo.right.lower, rigInfo.right.hand,
+			rigInfo.left.upper, rigInfo.left.lower, rigInfo.left.hand }
+	end
+	return { rigInfo.right.arm, rigInfo.left.arm }
+end
+
+-- ===================== ARM MATH =====================
+local function cframeFromDirection(position, dir)
+	local upRef = Vector3.new(0, 1, 0)
+	if math.abs(dir:Dot(upRef)) > 0.99 then
+		upRef = Vector3.new(1, 0, 0)
+	end
+	local look = CFrame.lookAt(position, position + dir, upRef)
+	return look * CFrame.Angles(math.rad(90), 0, 0)
+end
+
+local function pointPart(part, fromPos, toPos)
+	local dir = toPos - fromPos
+	if dir.Magnitude < 0.001 then return end
+	part.CFrame = cframeFromDirection(fromPos:Lerp(toPos, 0.5), dir.Unit)
+end
+
+-- Classic two-bone IK (used for R15's upper arm + forearm)
+local function solveTwoBone(shoulderPos, targetPos, upperLen, lowerLen)
+	local dir = targetPos - shoulderPos
+	local dist = math.clamp(dir.Magnitude, math.abs(upperLen - lowerLen) + 0.05, upperLen + lowerLen - 0.05)
+	dir = dir.Unit
+
+	local cosA = (upperLen ^ 2 + dist ^ 2 - lowerLen ^ 2) / (2 * upperLen * dist)
+	local angleA = math.acos(math.clamp(cosA, -1, 1))
+
+	local axis = dir:Cross(BEND_REF)
+	if axis.Magnitude < 0.001 then axis = Vector3.new(1, 0, 0) end
+	axis = axis.Unit
+
+	local elbowDir = CFrame.fromAxisAngle(axis, angleA):VectorToWorldSpace(dir)
+	local elbowPos = shoulderPos + elbowDir * upperLen
+	local handPos = shoulderPos + dir * dist
+	return elbowPos, handPos
+end
+
+local function updateSide(rigInfo, side, shoulderPos, targetPos)
+	local s = rigInfo[side]
+	if rigInfo.rigType == "R15" then
+		local elbowPos, handPos = solveTwoBone(shoulderPos, targetPos, s.upperLen, s.lowerLen)
+		pointPart(s.upper, shoulderPos, elbowPos)
+		pointPart(s.lower, elbowPos, handPos)
+		s.hand.CFrame = cframeFromDirection(handPos, (handPos - elbowPos).Unit)
+	else
+		local dir = targetPos - shoulderPos
+		local dist = math.clamp(dir.Magnitude, 0.2, s.armLen)
+		local tip = shoulderPos + dir.Unit * dist
+		pointPart(s.arm, shoulderPos, tip)
+	end
+end
+
+-- ===================== STATE (one per character) =====================
+local function initState(character)
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then return nil end
+	local rigInfo = getRigInfo(character)
+	if not rigInfo then return nil end
+
+	local jointNames = JOINTS_BY_RIG[rigInfo.rigType]
+	local originalJoints = {}
+	for _, name in ipairs(jointNames) do
+		originalJoints[name] = captureJoint(character, name)
+	end
+
+	if rigInfo.rigType == "R15" then
+		local rj, lj = originalJoints["RightShoulder"], originalJoints["LeftShoulder"]
+		if not (rj and lj) then return nil end
+		rigInfo.right.shoulderOffset = rj.c0
+		rigInfo.left.shoulderOffset = lj.c0
+		rigInfo.right.upperLen = rigInfo.right.upper.Size.Y
+		rigInfo.right.lowerLen = rigInfo.right.lower.Size.Y + rigInfo.right.hand.Size.Y * 0.5
+		rigInfo.left.upperLen = rigInfo.left.upper.Size.Y
+		rigInfo.left.lowerLen = rigInfo.left.lower.Size.Y + rigInfo.left.hand.Size.Y * 0.5
+	else
+		local rj, lj = originalJoints["Right Shoulder"], originalJoints["Left Shoulder"]
+		if not (rj and lj) then return nil end
+		rigInfo.right.shoulderOffset = rj.c0
+		rigInfo.left.shoulderOffset = lj.c0
+		rigInfo.right.armLen = rigInfo.right.arm.Size.Y
+		rigInfo.left.armLen = rigInfo.left.arm.Size.Y
+	end
+
+	local state = {
+		character = character,
+		humanoid = humanoid,
+		rigInfo = rigInfo,
+		originalJoints = originalJoints,
+		enabled = false,
+		leftVec = Vector2.new(0, 0),
+		rightVec = Vector2.new(0, 0),
+	}
+
+	return state
+end
+
+local function setVREnabled(state, enabled)
+	if not state or state.enabled == enabled then return end
+	state.enabled = enabled
+	local rigInfo = state.rigInfo
+	local jointNames = JOINTS_BY_RIG[rigInfo.rigType]
+	local parts = getArmParts(rigInfo)
+
+	if enabled then
+		for _, part in ipairs(parts) do
+			part.Anchored = true
+			part.CanCollide = false
+		end
+		for _, name in ipairs(jointNames) do
+			destroyJoint(state.character, name)
+		end
+	else
+		for _, name in ipairs(jointNames) do
+			restoreJoint(state.originalJoints[name])
+		end
+		for _, part in ipairs(parts) do
+			part.Anchored = false
+		end
+	end
+end
+
+local function stepState(state)
+	local rigInfo = state.rigInfo
+	local torsoCF = rigInfo.torso.CFrame
+
+	local rightShoulderPos = (torsoCF * rigInfo.right.shoulderOffset).Position
+	local leftShoulderPos = (torsoCF * rigInfo.left.shoulderOffset).Position
+
+	local rv, lv = state.rightVec, state.leftVec
+	local rightTarget = torsoCF:PointToWorldSpace(RIGHT_BASE + Vector3.new(rv.X * MOVE_RANGE, -rv.Y * MOVE_RANGE, 0))
+	local leftTarget = torsoCF:PointToWorldSpace(LEFT_BASE + Vector3.new(lv.X * MOVE_RANGE, -lv.Y * MOVE_RANGE, 0))
+
+	updateSide(rigInfo, "right", rightShoulderPos, rightTarget)
+	updateSide(rigInfo, "left", leftShoulderPos, leftTarget)
+end
+
+--------------------------------------------------------------------
+-- SERVER
+--------------------------------------------------------------------
+if RunService:IsServer() then
+	local remote = ReplicatedStorage:FindFirstChild("VRHandsRemote")
+	if not remote then
+		remote = Instance.new("RemoteEvent")
+		remote.Name = "VRHandsRemote"
+		remote.Parent = ReplicatedStorage
+	end
+
+	local states = {}
+
+	local function trackPlayer(player)
+		player.CharacterAdded:Connect(function(character)
+			local state = initState(character)
+			states[player] = state
+			if state then
+				state.humanoid.Died:Connect(function()
+					setVREnabled(state, false)
+				end)
+			end
+		end)
+		if player.Character then
+			local state = initState(player.Character)
+			states[player] = state
+			if state then
+				state.humanoid.Died:Connect(function()
+					setVREnabled(state, false)
+				end)
+			end
+		end
+	end
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		trackPlayer(player)
+	end
+	Players.PlayerAdded:Connect(trackPlayer)
+
+	Players.PlayerRemoving:Connect(function(player)
+		states[player] = nil
+	end)
+
+	remote.OnServerEvent:Connect(function(player, action, a, b, c, d)
+		local state = states[player]
+		if (not state or state.character ~= player.Character) and player.Character then
+			state = initState(player.Character)
+			states[player] = state
+		end
+		if not state then return end
+
+		if action == "toggle" then
+			setVREnabled(state, a == true)
+		elseif action == "update" then
+			state.leftVec = Vector2.new(math.clamp(a or 0, -1, 1), math.clamp(b or 0, -1, 1))
+			state.rightVec = Vector2.new(math.clamp(c or 0, -1, 1), math.clamp(d or 0, -1, 1))
+		end
+	end)
+
+	RunService.Heartbeat:Connect(function()
+		for player, state in pairs(states) do
+			if state.enabled and state.character.Parent and state.humanoid.Health > 0 then
+				stepState(state)
+			end
+		end
+	end)
+end
+
+--------------------------------------------------------------------
+-- CLIENT
+--------------------------------------------------------------------
+if RunService:IsClient() then
+	local UIS = game:GetService("UserInputService")
+	local player = Players.LocalPlayer
+	local playerGui = player:WaitForChild("PlayerGui")
+	local remote = ReplicatedStorage:WaitForChild("VRHandsRemote")
+
+	-- ---------- UI ----------
+	local PANEL_W, PANEL_H, HANDLE_H = 280, 175, 32
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "FakeVRHandsUI"
+	screenGui.ResetOnSpawn = false
+	screenGui.IgnoreGuiInset = true
+	screenGui.Parent = playerGui
+
+	local panel = Instance.new("Frame")
+	panel.Name = "Panel"
+	panel.Size = UDim2.new(0, PANEL_W, 0, PANEL_H)
+	panel.AnchorPoint = Vector2.new(0.5, 0)
+	panel.Position = UDim2.new(0.5, 0, 0.22, 0)
+	panel.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+	panel.BackgroundTransparency = 0.15
+	panel.BorderSizePixel = 0
+	panel.Parent = screenGui
+
+	local panelCorner = Instance.new("UICorner")
+	panelCorner.CornerRadius = UDim.new(0, 14)
+	panelCorner.Parent = panel
+
+	local handle = Instance.new("Frame")
+	handle.Name = "Handle"
+	handle.Size = UDim2.new(1, 0, 0, HANDLE_H)
+	handle.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+	handle.BorderSizePixel = 0
+	handle.Active = true
+	handle.Parent = panel
+
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Size = UDim2.new(0, 110, 1, 0)
+	title.Position = UDim2.new(0, 10, 0, 0)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 14
+	title.TextColor3 = Color3.new(1, 1, 1)
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Text = "Fake VR"
+	title.Parent = handle
+
+	local onOffButton = Instance.new("TextButton")
+	onOffButton.Size = UDim2.new(0, 68, 0, 24)
+	onOffButton.Position = UDim2.new(1, -102, 0.5, -12)
+	onOffButton.BackgroundColor3 = Color3.fromRGB(180, 60, 60)
+	onOffButton.Text = "OFF"
+	onOffButton.Font = Enum.Font.GothamBold
+	onOffButton.TextSize = 13
+	onOffButton.TextColor3 = Color3.new(1, 1, 1)
+	onOffButton.Parent = handle
+
+	local onOffCorner = Instance.new("UICorner")
+	onOffCorner.CornerRadius = UDim.new(0, 8)
+	onOffCorner.Parent = onOffButton
+
+	local minimizeButton = Instance.new("TextButton")
+	minimizeButton.Size = UDim2.new(0, 26, 0, 24)
+	minimizeButton.Position = UDim2.new(1, -28, 0.5, -12)
+	minimizeButton.BackgroundColor3 = Color3.fromRGB(70, 70, 82)
+	minimizeButton.Text = "-"
+	minimizeButton.Font = Enum.Font.GothamBold
+	minimizeButton.TextSize = 16
+	minimizeButton.TextColor3 = Color3.new(1, 1, 1)
+	minimizeButton.Parent = handle
+
+	local minimizeCorner = Instance.new("UICorner")
+	minimizeCorner.CornerRadius = UDim.new(0, 8)
+	minimizeCorner.Parent = minimizeButton
+
+	local stickArea = Instance.new("Frame")
+	stickArea.Name = "Sticks"
+	stickArea.BackgroundTransparency = 1
+	stickArea.Size = UDim2.new(1, 0, 1, -HANDLE_H)
+	stickArea.Position = UDim2.new(0, 0, 0, HANDLE_H)
+	stickArea.Parent = panel
+
+	local function createJoystick(label, xScale)
+		local holder = Instance.new("Frame")
+		holder.Size = UDim2.new(0, 100, 0, 100)
+		holder.AnchorPoint = Vector2.new(0.5, 0.5)
+		holder.Position = UDim2.new(xScale, 0, 0.5, 0)
+		holder.BackgroundColor3 = Color3.new(0, 0, 0)
+		holder.BackgroundTransparency = 0.55
+		holder.BorderSizePixel = 0
+		holder.Active = true
+		holder.Parent = stickArea
+
+		local ring = Instance.new("UICorner")
+		ring.CornerRadius = UDim.new(1, 0)
+		ring.Parent = holder
+
+		local tag = Instance.new("TextLabel")
+		tag.BackgroundTransparency = 1
+		tag.Size = UDim2.new(1, 0, 0, 14)
+		tag.Position = UDim2.new(0, 0, 1, 0)
+		tag.Text = label
+		tag.Font = Enum.Font.Gotham
+		tag.TextSize = 12
+		tag.TextColor3 = Color3.fromRGB(200, 200, 200)
+		tag.Parent = holder
+
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.new(0, 42, 0, 42)
+		knob.AnchorPoint = Vector2.new(0.5, 0.5)
+		knob.Position = UDim2.new(0.5, 0, 0.5, 0)
+		knob.BackgroundColor3 = Color3.new(1, 1, 1)
+		knob.BackgroundTransparency = 0.15
+		knob.BorderSizePixel = 0
+		knob.Parent = holder
+
+		local knobCorner = Instance.new("UICorner")
+		knobCorner.CornerRadius = UDim.new(1, 0)
+		knobCorner.Parent = knob
+
+		return holder, knob
+	end
+
+	local leftHolder, leftKnob = createJoystick("L", 0.27)
+	local rightHolder, rightKnob = createJoystick("R", 0.73)
+
+	-- ---------- DRAG THE WHOLE PANEL ----------
+	do
+		local activeTouch, mouseDown, dragStart, startPos = nil, false, nil, nil
+
+		local function beginDrag(input)
+			dragStart = Vector2.new(input.Position.X, input.Position.Y)
+			startPos = panel.Position
+		end
+
+		handle.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.Touch and not activeTouch then
+				activeTouch = input
+				beginDrag(input)
+			elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+				mouseDown = true
+				beginDrag(input)
+			end
+		end)
+
+		UIS.InputChanged:Connect(function(input)
+			local isTouch = input.UserInputType == Enum.UserInputType.Touch and input == activeTouch
+			local isMouse = mouseDown and input.UserInputType == Enum.UserInputType.MouseMovement
+			if isTouch or isMouse then
+				local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+				panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+			end
+		end)
+
+		UIS.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.Touch and input == activeTouch then
+				activeTouch = nil
+			elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+				mouseDown = false
+			end
+		end)
+	end
+
+	-- ---------- JOYSTICK INPUT (true simultaneous dual-stick) ----------
+	local function bindJoystick(holder, knob)
+		local value = Vector2.new(0, 0)
+		local activeTouch, mouseDown = nil, false
+
+		local function update(pos)
+			local center = holder.AbsolutePosition + holder.AbsoluteSize / 2
+			local radius = holder.AbsoluteSize.X / 2
+			local delta = Vector2.new(pos.X, pos.Y) - center
+			local dist = math.min(delta.Magnitude, radius)
+			local dir = delta.Magnitude > 0 and delta.Unit or Vector2.new(0, 0)
+			local clamped = dir * dist
+			knob.Position = UDim2.new(0.5, clamped.X, 0.5, clamped.Y)
+			value = Vector2.new(clamped.X / radius, clamped.Y / radius)
+		end
+
+		local function reset()
+			activeTouch, mouseDown = nil, false
+			value = Vector2.new(0, 0)
+			knob.Position = UDim2.new(0.5, 0, 0.5, 0)
+		end
+
+		holder.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.Touch and not activeTouch then
+				activeTouch = input
+				update(Vector2.new(input.Position.X, input.Position.Y))
+			elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+				mouseDown = true
+				update(Vector2.new(input.Position.X, input.Position.Y))
+			end
+		end)
+
+		UIS.InputChanged:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.Touch and input == activeTouch then
+				update(Vector2.new(input.Position.X, input.Position.Y))
+			elseif mouseDown and input.UserInputType == Enum.UserInputType.MouseMovement then
+				update(Vector2.new(input.Position.X, input.Position.Y))
+			end
+		end)
+
+		UIS.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.Touch and input == activeTouch then
+				reset()
+			elseif input.UserInputType == Enum.UserInputType.MouseButton1 and mouseDown then
+				reset()
+			end
+		end)
+
+		return function() return value end, reset
+	end
+
+	local getLeftValue, resetLeft = bindJoystick(leftHolder, leftKnob)
+	local getRightValue, resetRight = bindJoystick(rightHolder, rightKnob)
+
+	-- ---------- MINIMIZE ----------
+	local minimized = false
+	minimizeButton.Activated:Connect(function()
+		minimized = not minimized
+		stickArea.Visible = not minimized
+		panel.Size = minimized and UDim2.new(0, PANEL_W, 0, HANDLE_H) or UDim2.new(0, PANEL_W, 0, PANEL_H)
+		minimizeButton.Text = minimized and "+" or "-"
+		if minimized then
+			resetLeft()
+			resetRight()
+		end
+	end)
+
+	-- ---------- VR ON/OFF ----------
+	local myState = nil
+	local vrEnabled = false
+
+	local function applyToggle(enabled)
+		vrEnabled = enabled
+		onOffButton.Text = enabled and "ON" or "OFF"
+		onOffButton.BackgroundColor3 = enabled and Color3.fromRGB(60, 170, 90) or Color3.fromRGB(180, 60, 60)
+		if myState then
+			setVREnabled(myState, enabled)
+		end
+	end
+
+	onOffButton.Activated:Connect(function()
+		applyToggle(not vrEnabled)
+		remote:FireServer("toggle", vrEnabled)
+	end)
+
+	local function setupLocalCharacter(character)
+		myState = initState(character)
+		if myState then
+			myState.humanoid.Died:Connect(function()
+				setVREnabled(myState, false)
+			end)
+			if vrEnabled then
+				setVREnabled(myState, true)
+			end
+		end
+	end
+
+	if player.Character then setupLocalCharacter(player.Character) end
+	player.CharacterAdded:Connect(setupLocalCharacter)
+
+	-- ---------- MAIN LOOP ----------
+	local sendTimer = 0
+	RunService.RenderStepped:Connect(function(dt)
+		if not myState or not myState.character.Parent then return end
+
+		myState.leftVec = getLeftValue()
+		myState.rightVec = getRightValue()
+
+		if myState.enabled and myState.humanoid.Health > 0 then
+			stepState(myState) -- local prediction so your own view feels instant
+		end
+
+		sendTimer = sendTimer + dt
+		if sendTimer >= SEND_INTERVAL then
+			sendTimer = 0
+			remote:FireServer("update", myState.leftVec.X, myState.leftVec.Y, myState.rightVec.X, myState.rightVec.Y)
+		end
+	end)
+end
+
